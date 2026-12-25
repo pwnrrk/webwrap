@@ -1,9 +1,11 @@
 'use strict';
 
 const { app, BrowserWindow, Menu, Tray, desktopCapturer, nativeImage, session, shell } = require('electron');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const config = require('./app.json');
+const icons = require('./icons.cjs');
 
 const ICON_PATH = path.join(__dirname, 'icon.png');
 const PARTITION = `persist:${config.id}`;
@@ -27,9 +29,43 @@ app.userAgentFallback =
   config.userAgent || app.userAgentFallback.replace(/\s(Electron|webwrap-[\w-]+)\/\S+/g, '');
 
 const stateFile = path.join(app.getPath('userData'), 'window-state.json');
-const baseIcon = nativeImage.createFromPath(ICON_PATH);
-const useTray = config.tray && !baseIcon.isEmpty();
+const bundledIcon = nativeImage.createFromPath(ICON_PATH);
+const ICON_NAMES = config.iconNames ?? [];
 
+// nativeImage only decodes PNG and JPEG, so theme SVGs go through librsvg.
+function loadImage(file, size) {
+  if (file.endsWith('.png')) return nativeImage.createFromPath(file);
+  try {
+    const png = execFileSync('rsvg-convert', ['-w', String(size), '-h', String(size), file], { timeout: 5000 });
+    return nativeImage.createFromBuffer(png);
+  } catch {
+    return nativeImage.createEmpty();
+  }
+}
+
+function themedImage(names, size, theme) {
+  const found = icons.findIcon(names, size, theme);
+  if (!found) return null;
+  const image = loadImage(found.file, size);
+  return image.isEmpty() ? null : image;
+}
+
+/** Icons for the current theme, falling back to the one installed with the app. */
+function loadIcons(theme) {
+  const windowIcon = themedImage(ICON_NAMES, 256, theme) ?? bundledIcon;
+  const themedTray = themedImage(icons.trayNames(ICON_NAMES), 32, theme);
+  return {
+    window: windowIcon,
+    tray: themedTray ?? windowIcon,
+    unread: themedImage(icons.unreadTrayNames(ICON_NAMES), 32, theme),
+  };
+}
+
+let iconTheme = icons.currentTheme();
+let appIcons = loadIcons(iconTheme);
+const useTray = config.tray && !appIcons.tray.isEmpty();
+
+let unreadCount = 0;
 let win = null;
 let tray = null;
 let quitting = false;
@@ -99,9 +135,11 @@ function showWindow() {
   win.focus();
 }
 
+const trayIcon = () => appIcons.tray.resize({ width: 32, height: 32 });
+
 function badgedIcon() {
   const size = 32;
-  const img = baseIcon.resize({ width: size, height: size });
+  const img = trayIcon();
   const buf = Buffer.from(img.toBitmap());
   const cx = 23;
   const cy = 23;
@@ -120,10 +158,17 @@ function badgedIcon() {
   return nativeImage.createFromBitmap(buf, { width: size, height: size });
 }
 
+function updateTrayImage() {
+  if (!tray) return;
+  if (unreadCount === 0) tray.setImage(trayIcon());
+  else tray.setImage(appIcons.unread?.resize({ width: 32, height: 32 }) ?? badgedIcon());
+}
+
 function setUnread(count) {
+  unreadCount = count;
   app.setBadgeCount(count);
   if (!tray) return;
-  tray.setImage(count > 0 ? badgedIcon() : baseIcon.resize({ width: 32, height: 32 }));
+  updateTrayImage();
   tray.setToolTip(count > 0 ? `${config.name} (${count})` : config.name);
 }
 
@@ -138,7 +183,7 @@ function unreadFromTitle(title) {
 
 function createTray() {
   if (!useTray) return;
-  tray = new Tray(baseIcon.resize({ width: 32, height: 32 }));
+  tray = new Tray(trayIcon());
   tray.setToolTip(config.name);
   tray.on('click', () => (win && win.isVisible() && win.isFocused() ? win.hide() : showWindow()));
   tray.setContextMenu(
@@ -160,7 +205,7 @@ function createWindow() {
     y: state.y,
     show: false,
     title: config.name,
-    icon: baseIcon.isEmpty() ? undefined : baseIcon,
+    icon: appIcons.window.isEmpty() ? undefined : appIcons.window,
     autoHideMenuBar: true,
     webPreferences: {
       partition: PARTITION,
@@ -192,6 +237,28 @@ function createWindow() {
 
   win.webContents.on('page-title-updated', (_event, title) => setUnread(unreadFromTitle(title)));
   win.loadURL(config.url);
+}
+
+function watchIconTheme() {
+  if (ICON_NAMES.length === 0) return;
+  let timer = null;
+  const refresh = () => {
+    const theme = icons.currentTheme();
+    if (theme === iconTheme) return;
+    iconTheme = theme;
+    appIcons = loadIcons(theme);
+    updateTrayImage();
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!appIcons.window.isEmpty()) window.setIcon(appIcons.window);
+    }
+  };
+  // Polling, because desktops replace these files rather than writing in place.
+  for (const file of icons.themeConfigFiles()) {
+    fs.watchFile(file, { interval: 3000 }, () => {
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 500);
+    });
+  }
 }
 
 function setupSession() {
@@ -264,5 +331,6 @@ if (!app.requestSingleInstanceLock()) {
     setupMenu();
     createTray();
     createWindow();
+    watchIconTheme();
   });
 }

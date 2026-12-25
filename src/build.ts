@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,11 +9,19 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+/** Icon theme lookup, shared with the generated apps. */
+const { currentTheme, findIcon } = createRequire(import.meta.url)('../template/icons.cjs') as {
+  currentTheme(): string;
+  findIcon(names: string[], size: number): { name: string; file: string } | null;
+};
+
 /** Persisted per-app configuration; also read at runtime by the Electron main process. */
 export interface AppConfig {
   id: string;
   name: string;
   url: string;
+  /** Icon theme names to look for, most preferred first. Empty disables theming. */
+  iconNames?: string[];
   allowedHosts: string[];
   /** Overrides the user agent. By default the Electron token is stripped from Chromium's own. */
   userAgent?: string;
@@ -38,7 +47,7 @@ export const paths = {
   config: process.env.XDG_CONFIG_HOME ?? path.join(HOME, '.config'),
 };
 
-const TEMPLATE_MAIN = fileURLToPath(new URL('../template/main.cjs', import.meta.url));
+const TEMPLATE_DIR = fileURLToPath(new URL('../template/', import.meta.url));
 
 const appDir = (id: string): string => path.join(paths.apps, id);
 const launcherPath = (id: string): string => path.join(paths.bin, `webwrap-${id}`);
@@ -64,7 +73,9 @@ export async function installApp(config: AppConfig, iconSource?: string): Promis
   const dir = appDir(config.id);
   await fs.mkdir(dir, { recursive: true });
 
-  await fs.copyFile(TEMPLATE_MAIN, path.join(dir, 'main.cjs'));
+  await Promise.all(
+    ['main.cjs', 'icons.cjs'].map((f) => fs.copyFile(path.join(TEMPLATE_DIR, f), path.join(dir, f))),
+  );
   await fs.writeFile(path.join(dir, 'package.json'), packageJson(config));
   await fs.writeFile(path.join(dir, 'app.json'), JSON.stringify(config, null, 2));
 
@@ -84,11 +95,13 @@ export async function installApp(config: AppConfig, iconSource?: string): Promis
   }
   await fs.writeFile(
     desktopPath(config.id),
-    desktopEntry(config, launcherPath(config.id), hasIcon ? `webwrap-${config.id}` : 'applications-internet'),
+    desktopEntry(config, launcherPath(config.id), desktopIcon(config, hasIcon ? `webwrap-${config.id}` : undefined)),
   );
 
   await Promise.allSettled([
     execFileAsync('update-desktop-database', [paths.desktop]),
+    // Makes the Plasma menu re-read the entry right away.
+    execFileAsync('kbuildsycoca6'),
     execFileAsync('gtk-update-icon-cache', ['-q', '-t', path.join(DATA_HOME, 'icons/hicolor')]),
   ]);
   return warnings;
@@ -128,6 +141,21 @@ export async function listApps(): Promise<AppConfig[]> {
   return configs.filter((c): c is AppConfig => c !== null).sort((a, b) => a.id.localeCompare(b.id));
 }
 
+/** Which icon each installed app's menu entry uses, and what the current theme offers for it. */
+export async function iconReport(): Promise<string[]> {
+  const lines = [`icon theme: ${currentTheme()}`];
+  for (const app of await listApps()) {
+    const entry = await fs.readFile(desktopPath(app.id), 'utf8').catch(() => '');
+    const used = /^Icon=(.*)$/m.exec(entry)?.[1] ?? 'no menu entry';
+    const found = findIcon(app.iconNames ?? [], 256)?.file ?? (app.iconNames ? 'none' : 'not set up, run rebuild');
+    lines.push(`${app.id}: menu uses "${used}", theme file: ${found}`);
+    if (await exists(`/usr/share/applications/webwrap-${app.id}.desktop`)) {
+      lines.push(`${app.id}: also installed system-wide by pacman`);
+    }
+  }
+  return lines;
+}
+
 /**
  * Writes an Arch PKGBUILD (plus the app files it packages) so the wrapper can be installed system-wide with pacman.
  *
@@ -142,13 +170,13 @@ export async function writePkgbuild(id: string, outRoot: string): Promise<string
   const src = appDir(id);
   await fs.mkdir(out, { recursive: true });
 
-  const files = ['main.cjs', 'package.json', 'app.json'];
+  const files = ['main.cjs', 'icons.cjs', 'package.json', 'app.json'];
   const hasIcon = await exists(path.join(src, 'icon.png'));
   if (hasIcon) files.push('icon.png');
   await Promise.all(files.map((f) => fs.copyFile(path.join(src, f), path.join(out, f))));
 
   const launcher = `#!/bin/sh\nexec ${config.electron} /usr/lib/${pkgname} "$@"`;
-  const desktop = desktopEntry(config, pkgname, hasIcon ? pkgname : 'applications-internet').trimEnd();
+  const desktop = desktopEntry(config, pkgname, desktopIcon(config, hasIcon ? pkgname : undefined)).trimEnd();
 
   const lines = [
     `pkgname=${pkgname}`,
@@ -158,12 +186,12 @@ export async function writePkgbuild(id: string, outRoot: string): Promise<string
     `arch=('any')`,
     `url="${config.url}"`,
     `license=('MIT')`,
-    `depends=('${config.electron}')`,
+    `depends=('${config.electron}' 'librsvg')`,
     `source=(${files.join(' ')})`,
     `sha256sums=(${files.map(() => `'SKIP'`).join(' ')})`,
     ``,
     `package() {`,
-    `  install -Dm644 main.cjs package.json app.json ${hasIcon ? 'icon.png ' : ''}-t "$pkgdir/usr/lib/${pkgname}/"`,
+    `  install -Dm644 main.cjs icons.cjs package.json app.json ${hasIcon ? 'icon.png ' : ''}-t "$pkgdir/usr/lib/${pkgname}/"`,
     `  install -Dm755 /dev/stdin "$pkgdir/usr/bin/${pkgname}" <<'EOF'`,
     launcher,
     `EOF`,
@@ -191,6 +219,11 @@ function packageJson(config: AppConfig): string {
     null,
     2,
   );
+}
+
+/** A themed icon name when the current theme has one, so the launcher matches the desktop. */
+function desktopIcon(config: AppConfig, installed: string | undefined): string {
+  return findIcon(config.iconNames ?? [], 256)?.name ?? installed ?? 'applications-internet';
 }
 
 function desktopEntry(config: AppConfig, exec: string, icon: string): string {

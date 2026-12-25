@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { promisify } from 'node:util';
-import { AppConfig, installApp, listApps, loadConfig, paths, removeApp, writePkgbuild } from './build.js';
+import { AppConfig, iconReport, installApp, listApps, loadConfig, paths, removeApp, writePkgbuild } from './build.js';
 import { PRESETS } from './presets.js';
 
 const execFileAsync = promisify(execFile);
@@ -18,13 +18,14 @@ Usage:
   webwrap rm <id> [--purge]          Remove app (--purge also wipes its login session)
   webwrap pkgbuild <id> [--out dir]  Generate a PKGBUILD for pacman install
   webwrap presets                    List built-in presets
-  webwrap doctor                     Check Electron, session type, tray support
+  webwrap doctor                     Check Electron, session type, tray support, icons
 
 Options for add:
   --id <id>            App id (default: preset name / slug of --name)
   --name <name>        Display name
   --url <url>          Start URL
-  --icon <file.png>    Icon (default: site favicon)
+  --icon <file.png>    Icon (default: icon theme, else site favicon)
+  --icon-name <name>   Icon theme name to use (repeatable)
   --allow <host>       Extra host allowed inside the window (repeatable)
   --ua <string>        Override user agent
   --electron <bin>     Electron executable (default: electron)
@@ -39,6 +40,7 @@ const { values, positionals } = parseArgs({
     name: { type: 'string' },
     url: { type: 'string' },
     icon: { type: 'string' },
+    'icon-name': { type: 'string', multiple: true },
     allow: { type: 'string', multiple: true },
     ua: { type: 'string' },
     electron: { type: 'string' },
@@ -49,6 +51,9 @@ const { values, positionals } = parseArgs({
     help: { type: 'boolean', short: 'h' },
   },
 });
+
+// An explicit --icon file wins over the theme.
+const iconNames = (fallback: string[]): string[] => values['icon-name'] ?? (values.icon ? [] : fallback);
 
 const slugify = (s: string): string =>
   s
@@ -71,6 +76,7 @@ async function cmdAdd(key: string | undefined): Promise<void> {
     id,
     name,
     url,
+    iconNames: iconNames(preset?.icons ?? [id]),
     allowedHosts: [...new Set([host, ...(preset?.hosts ?? []), ...(values.allow ?? [])])],
     userAgent: values.ua,
     tray: !values['no-tray'],
@@ -91,6 +97,9 @@ async function cmdAdd(key: string | undefined): Promise<void> {
 
 async function cmdRebuild(id: string): Promise<void> {
   const config = await loadConfig(id);
+  // Apps installed before icon theming have no names stored yet.
+  const preset = Object.values(PRESETS).find((p) => p.url === config.url);
+  config.iconNames = iconNames(config.iconNames ?? preset?.icons ?? [config.id]);
   const warnings = await installApp(config, values.icon);
   warnings.forEach((w) => console.warn(`warn: ${w}`));
   console.log(`Rebuilt ${config.name}`);
@@ -121,6 +130,13 @@ async function cmdDoctor(): Promise<void> {
   } catch {
     console.log(`FAIL  ${electron} not installed -> sudo pacman -S ${electron}`);
   }
+  try {
+    await execFileAsync('rsvg-convert', ['--version']);
+    console.log('ok    rsvg-convert');
+  } catch {
+    console.log('FAIL  rsvg-convert not installed, SVG theme icons will not load -> sudo pacman -S librsvg');
+  }
+  for (const line of await iconReport()) console.log(`info  ${line}`);
   console.log(`info  session: ${process.env.XDG_SESSION_TYPE ?? 'unknown'} (${process.env.XDG_CURRENT_DESKTOP ?? 'unknown DE'})`);
   if (/gnome/i.test(process.env.XDG_CURRENT_DESKTOP ?? '')) {
     console.log('info  GNOME needs the AppIndicator extension for tray icons (pacman -S gnome-shell-extension-appindicator)');
