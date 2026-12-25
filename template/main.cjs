@@ -56,6 +56,23 @@ function scheduleSaveState() {
   saveTimer = setTimeout(saveState, 500);
 }
 
+const PIP_FRAME = 'webwrap-pip';
+
+// Electron can't host Document Picture-in-Picture (electron/electron#39633), which Teams uses
+// for its floating call window, so back requestWindow() with an ordinary popup.
+const PIP_SHIM = `(() => {
+  const pip = window.documentPictureInPicture;
+  if (!pip) return;
+  let current = null;
+  pip.requestWindow = async ({ width = 360, height = 240 } = {}) => {
+    // Like the real API, replace any window that is already open.
+    if (current && !current.closed) current.close();
+    current = window.open('about:blank', '${PIP_FRAME}', 'popup,width=' + width + ',height=' + height);
+    if (!current) throw new DOMException('Could not open the window', 'NotAllowedError');
+    return current;
+  };
+})();`;
+
 function isInternal(url) {
   try {
     const { protocol, hostname } = new URL(url);
@@ -212,9 +229,16 @@ function setupMenu() {
 app.on('web-contents-created', (_event, contents) => {
   if (contents.getType() !== 'window') return;
 
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.on('dom-ready', () => {
+    if (isInternal(contents.getURL())) contents.executeJavaScript(PIP_SHIM).catch(() => {});
+  });
+
+  contents.setWindowOpenHandler(({ url, frameName }) => {
     if (isInternal(url)) {
-      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } };
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: { autoHideMenuBar: true, alwaysOnTop: frameName === PIP_FRAME },
+      };
     }
     openExternal(url);
     return { action: 'deny' };
